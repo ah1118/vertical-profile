@@ -1,6 +1,4 @@
-// profile.js — improved Vertical Volume Profile
-// Changes: right-aligned price labels, bars start from LEFT and extend to the right (both buy & sell)
-// fixed canvas resize (use boundingClientRect) to avoid white column, pointer drag zoom works even when tooltip visible
+// profile.js — Vertical Volume Profile with simple persistence (localStorage)
 
 const canvas = document.getElementById('profileCanvas');
 const ctx = canvas.getContext('2d');
@@ -10,7 +8,9 @@ const pauseBtn = document.getElementById('pauseBtn');
 const bucketInput = document.getElementById('bucket');
 const autoConnectCheckbox = document.getElementById('autoConnect');
 const tooltip = document.getElementById('tooltip');
-let wsDepth = null; let paused = false;
+
+let wsDepth = null;
+let paused = false;
 
 // raw book
 const bids = new Map();
@@ -19,12 +19,16 @@ let buckets = new Map();
 
 // zoom state
 let zoomFactor = 1.0;
-let isDragging = false; let dragStartY = 0; let dragStartZoom = 1.0;
+let isDragging = false;
+let dragStartY = 0;
+let dragStartZoom = 1.0;
+
+// autosave interval (ms)
+const AUTOSAVE_MS = 5000; // save every 5s (change if you like)
 
 function resize(){
   const dpr = window.devicePixelRatio || 1;
   const rect = canvas.getBoundingClientRect();
-  // if canvas has 0 width (not yet in layout) use fallback
   const width = rect.width || (window.innerWidth - 40);
   const height = rect.height || (window.innerHeight - 140);
   canvas.style.width = width + 'px';
@@ -42,25 +46,112 @@ function roundToBucket(price, bucket){
   return Math.round(price * inv) / inv;
 }
 
+// ----- Persistence helpers (localStorage) -----
+function storageKeyForSymbol(sym){
+  return `profile_snap:${sym.toUpperCase()}`;
+}
+
+// Save current aggregated buckets for symbol to localStorage
+function saveBucketsToLocalStorage(sym){
+  try{
+    const key = storageKeyForSymbol(sym);
+    // Convert map -> array of {price, bid, ask}
+    const arr = Array.from(buckets.values()).map(b => ({ price: b.price, bid: b.bid, ask: b.ask }));
+    const payload = { ts: Date.now(), symbol: sym.toUpperCase(), bucketSize: parseFloat(bucketInput.value) || 0.5, data: arr };
+    localStorage.setItem(key, JSON.stringify(payload));
+    // optional: debug
+    // console.log('Saved snapshot', key, arr.length);
+  }catch(err){
+    console.warn('saveBucketsToLocalStorage error', err);
+  }
+}
+
+// Load saved snapshot for symbol (returns true if loaded)
+function loadBucketsFromLocalStorage(sym){
+  try{
+    const key = storageKeyForSymbol(sym);
+    const raw = localStorage.getItem(key);
+    if(!raw) return false;
+    const payload = JSON.parse(raw);
+    if(!payload || !Array.isArray(payload.data)) return false;
+
+    // rebuild buckets Map from saved data
+    buckets = new Map();
+    for(const item of payload.data){
+      // use price as key (number) to be consistent
+      const k = Number(item.price);
+      const cur = buckets.get(k) || { bid: 0, ask: 0, price: k };
+      cur.bid = (item.bid || 0);
+      cur.ask = (item.ask || 0);
+      buckets.set(k, cur);
+    }
+    console.log('Loaded saved snapshot for', sym, 'rows=', buckets.size);
+    return true;
+  }catch(err){
+    console.warn('loadBucketsFromLocalStorage error', err);
+    return false;
+  }
+}
+
+// Remove saved snapshot for symbol
+function clearSaved(sym){
+  try{
+    const key = storageKeyForSymbol(sym);
+    localStorage.removeItem(key);
+    console.log('Cleared saved snapshot for', sym);
+  }catch(e){ console.warn(e); }
+}
+
+// Export saved snapshot for current symbol (returns JSON string)
+function exportSaved(sym){
+  const key = storageKeyForSymbol(sym || symbolInput.value.trim());
+  return localStorage.getItem(key);
+}
+
+// Import snapshot JSON string for current symbol (overwrites saved)
+function importSaved(jsonStr, sym){
+  try{
+    const payload = JSON.parse(jsonStr);
+    const key = storageKeyForSymbol(sym || (payload && payload.symbol) || symbolInput.value.trim());
+    localStorage.setItem(key, JSON.stringify(payload));
+    // also load into memory immediately
+    loadBucketsFromLocalStorage(key.split(':')[1]);
+    return true;
+  }catch(e){
+    console.warn('importSaved failed', e);
+    return false;
+  }
+}
+
+// ----- End persistence helpers -----
+
+
+// Rebuild aggregated buckets from raw bids/asks
 function rebuildBuckets(){
   buckets = new Map();
   const bucketSize = parseFloat(bucketInput.value) || 0.5;
+  if(bucketSize <= 0) return;
+
+  // Use numeric bucket key = rounded price (avoid string keys & floating issues)
   for(const [pStr, q] of bids){
     const p = parseFloat(pStr);
-    const key = roundToBucket(p, bucketSize).toFixed(8);
-    const cur = buckets.get(key) || {bid:0, ask:0, price:parseFloat(key)};
+    const priceBucket = roundToBucket(p, bucketSize);
+    const key = Number(priceBucket);
+    const cur = buckets.get(key) || { bid: 0, ask: 0, price: key };
     cur.bid += q;
     buckets.set(key, cur);
   }
   for(const [pStr, q] of asks){
     const p = parseFloat(pStr);
-    const key = roundToBucket(p, bucketSize).toFixed(8);
-    const cur = buckets.get(key) || {bid:0, ask:0, price:parseFloat(key)};
+    const priceBucket = roundToBucket(p, bucketSize);
+    const key = Number(priceBucket);
+    const cur = buckets.get(key) || { bid: 0, ask: 0, price: key };
     cur.ask += q;
     buckets.set(key, cur);
   }
 }
 
+// connect to Binance depth
 function connect(sym){
   if(wsDepth){ try{ wsDepth.close(); }catch(e){} wsDepth=null; }
   bids.clear(); asks.clear(); buckets.clear();
@@ -77,13 +168,30 @@ function connect(sym){
     if(d.b) for(const [price, qty] of d.b){ const q = parseFloat(qty); if(q===0) bids.delete(price); else bids.set(price, q); }
     if(d.a) for(const [price, qty] of d.a){ const q = parseFloat(qty); if(q===0) asks.delete(price); else asks.set(price, q); }
     rebuildBuckets();
+    // persist on rebuild (but we also have periodic autosave)
   };
 }
 
-connectBtn.addEventListener('click', ()=>{ connect(symbolInput.value.trim() || 'BTCUSDT'); });
+// UI wiring
+connectBtn.addEventListener('click', ()=>{
+  const s = symbolInput.value.trim() || 'BTCUSDT';
+  // try to load saved snapshot first (so user sees saved snapshot immediately)
+  const loaded = loadBucketsFromLocalStorage(s);
+  if(!loaded){
+    // if nothing to load, start with empty and connect (so live updates come)
+    console.log('No saved snapshot for', s);
+  }
+  connect(s);
+});
 pauseBtn.addEventListener('click', ()=>{ paused = !paused; pauseBtn.textContent = paused ? 'Resume' : 'Pause'; });
-if(autoConnectCheckbox && autoConnectCheckbox.checked){ setTimeout(()=>connect(symbolInput.value.trim() || 'BTCUSDT'), 150); }
+if(autoConnectCheckbox && autoConnectCheckbox.checked){
+  const s = symbolInput.value.trim() || 'BTCUSDT';
+  // load any saved
+  loadBucketsFromLocalStorage(s);
+  setTimeout(()=>connect(s), 150);
+}
 
+// draw loop & zoom logic (unchanged main behavior)
 function getCenterPrice(){
   const bidPrices = Array.from(bids.keys()).map(p=>parseFloat(p));
   const askPrices = Array.from(asks.keys()).map(p=>parseFloat(p));
@@ -119,7 +227,7 @@ function draw(){
   const arr = arrAll.slice(start, end);
 
   // sizing
-  const padTop = 20, padBottom = 20, padLeft = 12, padRight = 80; // reserve right area for price text
+  const padTop = 20, padBottom = 20, padLeft = 12, padRight = 80;
   const usableH = h - padTop - padBottom;
   const rowH = usableH / arr.length;
   const maxBarW = Math.max(60, w - padLeft - padRight - 20);
@@ -142,8 +250,9 @@ function draw(){
     // draw ask (red) immediately after bid (so both extend right)
     if(b.ask>0){ ctx.fillStyle = 'rgba(239,68,68,0.95)'; ctx.fillRect(padLeft + bidW + 2, y - rowH*0.35, askW, rowH*0.7); }
 
-    // price label on the right
-    ctx.fillStyle = 'rgba(255,255,255,0.85)'; ctx.fillText(b.price.toFixed(2), w - 12, y - rowH*0.25);
+    // price label on the right — format decimals according to bucket size
+    const decimals = getDecimalsFromBucket(parseFloat(bucketInput.value) || 0.5);
+    ctx.fillStyle = 'rgba(255,255,255,0.85)'; ctx.fillText(b.price.toFixed(decimals), w - 12, y - rowH*0.25);
 
     // subtle separators
     ctx.fillStyle = 'rgba(255,255,255,0.02)'; ctx.fillRect(0, y + rowH*0.35, w, 1);
@@ -200,11 +309,17 @@ canvas.addEventListener('mousemove', (e)=>{
   // if there's not enough room on the right, show tooltip on left
   if(rect.right + 180 < window.innerWidth) tooltip.style.left = (rect.left + rect.width - 180) + 'px'; else tooltip.style.left = (rect.left + 12) + 'px';
   tooltip.style.top = (rect.top + padTop + idx*rowH) + 'px';
-  tooltip.innerHTML = `<strong>${b.price.toFixed(8)}</strong><br>Bid: ${b.bid}<br>Ask: ${b.ask}`;
+  const decimals = getDecimalsFromBucket(parseFloat(bucketInput.value) || 0.5);
+  tooltip.innerHTML = `<strong>${b.price.toFixed(decimals)}</strong><br>Bid: ${b.bid}<br>Ask: ${b.ask}`;
 });
 canvas.addEventListener('mouseleave', ()=>{ if(!isDragging) tooltip.style.display='none'; });
 
-bucketInput.addEventListener('change', rebuildBuckets);
+bucketInput.addEventListener('change', () => {
+  // rebuild using the new bucket and try to re-persist immediately
+  rebuildBuckets();
+  const sym = symbolInput.value.trim() || 'BTCUSDT';
+  saveBucketsToLocalStorage(sym);
+});
 
 // helper reused
 function getCenterPrice(){
@@ -222,3 +337,39 @@ canvas.addEventListener('dblclick', ()=>{ zoomFactor = 1.0; });
 
 // safety: ensure tooltip never captures pointer events
 if(tooltip) tooltip.style.pointerEvents = 'none';
+
+// ---- Decimals helper ----
+function getDecimalsFromBucket(bucketSize){
+  if (!isFinite(bucketSize) || bucketSize <= 0) return 0;
+  const dec = Math.max(0, Math.ceil(-Math.log10(Math.abs(bucketSize))));
+  return Math.min(8, dec); // clamp to 8 decimals
+}
+
+// ---- Autosave loop ----
+let autosaveTimer = null;
+function startAutosave(){
+  if(autosaveTimer) return;
+  autosaveTimer = setInterval(()=>{
+    try{
+      const sym = (symbolInput.value.trim() || 'BTCUSDT').toUpperCase();
+      // save only if there is data
+      if(buckets && buckets.size > 0) saveBucketsToLocalStorage(sym);
+    }catch(e){
+      console.warn('autosave err', e);
+    }
+  }, AUTOSAVE_MS);
+}
+function stopAutosave(){
+  if(autosaveTimer){ clearInterval(autosaveTimer); autosaveTimer = null; }
+}
+// start autosave automatically
+startAutosave();
+
+// expose helpers for console usage
+window.profilePersistence = {
+  saveBucketsToLocalStorage,
+  loadBucketsFromLocalStorage,
+  clearSaved,
+  exportSaved,
+  importSaved
+};
